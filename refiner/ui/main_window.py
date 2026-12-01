@@ -49,7 +49,7 @@ from .workers import ConversionWorker, ScanWorker
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, backend_name: str = "sam2", device: str | None = None, checkpoint: str | None = None):
+    def __init__(self, backend_name: str = "sam3", device: str | None = None, checkpoint: str | None = None):
         super().__init__()
         self.backend_name = backend_name
         self.device = device

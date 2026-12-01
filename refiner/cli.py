@@ -20,7 +20,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--backend",
         choices=list(BACKENDS),
-        default="sam2",
+        default="sam3",
         help="Segmentation backend. 'fallback' draws placeholder ellipses for UI testing "
              "only and never produces a usable dataset.",
     )

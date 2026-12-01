@@ -44,7 +44,7 @@ class Sam3Backend(SegmentationBackend):
     name = "sam3"
 
     #: Checkpoint filenames published for each release, newest first.
-    KNOWN_CHECKPOINTS = ("sam3.1_multiplex.pt", "sam3.pt")
+    KNOWN_CHECKPOINTS = ("sam3.pt",)
 
     def __init__(self, device: str | None = None, checkpoint_path: str | None = None):
         self.device = device or os.getenv("SAM3_DEVICE")

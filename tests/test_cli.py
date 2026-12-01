@@ -40,7 +40,7 @@ def test_cli_default_is_a_real_model_not_the_placeholder(argv):
     argv()
     default = app_module.parse_args().backend
     assert default != "fallback", "the default backend must produce real segmentation"
-    assert default in BACKENDS
+    assert default == "sam3"
 
 
 def test_cli_choices_match_the_factory(argv):
