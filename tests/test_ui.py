@@ -30,6 +30,22 @@ def qapp():
     yield app
 
 
+@pytest.fixture(autouse=True)
+def cleanup_qt_widgets(qapp):
+    yield
+
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    for widget in QApplication.topLevelWidgets():
+        widget.close()
+        widget.deleteLater()
+
+    QCoreApplication.sendPostedEvents(
+        None, QEvent.Type.DeferredDelete
+    )
+    qapp.processEvents()
+
+
 @pytest.fixture
 def dataset(tmp_path: Path) -> Path:
     src = tmp_path / "src"
