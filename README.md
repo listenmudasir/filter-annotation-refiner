@@ -45,9 +45,15 @@ inflates a ring by **34%**. Both are 1.00 and 0.98 here.
   speckle floor and simplification bound are chosen per class from the measured
   geometry of its boxes, so thin structures (hair, cracks, wires) keep their detail
   and compact blobs simplify hard — on datasets the tool has never seen.
-- **Multiple SAM backends** — SAM 2.1 (default, openly downloadable weights) and
-  SAM 3 / 3.1. A placeholder backend exists for UI testing and is clearly labelled
-  as such.
+- **SAM 3 as the default segmentation model** — bounding-box-guided
+  instance segmentation using Meta's Segment Anything Model 3.
+- **Automatic model initialization** — background loading at application
+  startup, automatic checkpoint discovery and CUDA device selection.
+- **Persistent model reuse** — retain the initialized model across
+  conversion sessions without repeatedly loading its checkpoint.
+- **Optional SAM 2.1 backend** — available through explicit selection.
+- **Model readiness and recovery** — initialization status and retry
+  controls for recovering from model-loading failures.
 - **Quality scoring and a review queue.** Every object gets SAM confidence, candidate
   stability, image-edge support, leakage, fragmentation, and polygon fidelity.
   Low-confidence objects land in a filterable review queue; the rest are already
@@ -66,58 +72,135 @@ inflates a ring by **34%**. Both are 1.00 and 0.98 here.
 |---|---|
 | Zoom to any object, filter by failure reason | Written for every converted image |
 
-## Install
+## Installation
 
-Requires Python 3.12+. A GPU is strongly recommended.
+### System requirements
+
+| Component | Requirement |
+|---|---|
+| Python | 3.12+ |
+| GPU | NVIDIA CUDA-capable GPU recommended |
+| Framework | PyTorch with compatible CUDA support |
+| Default model | Meta SAM 3 |
+| Alternative model | SAM 2.1 |
+| Interface | PySide6 |
+
+### 1. Clone the repository
 
 ```bash
 git clone https://github.com/listenmudasir/filter-annotation-refiner.git
 cd filter-annotation-refiner
-
-conda create -n far python=3.12 -y && conda activate far
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
-pip install -r requirements.txt
 ```
 
-### Get a SAM 2.1 checkpoint
+### 2. Create the environment
 
 ```bash
-pip install "git+https://github.com/facebookresearch/sam2.git"
-mkdir -p ~/sam2/checkpoints && cd ~/sam2/checkpoints
-wget https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_large.pt
+conda create -n far python=3.12 -y
+conda activate far
 ```
 
-The checkpoint is found automatically from common locations, or set it explicitly:
+### 3. Install dependencies
+
+Install a PyTorch build compatible with your GPU and NVIDIA driver.
 
 ```bash
-export SAM2_CHECKPOINT=~/sam2/checkpoints/sam2.1_hiera_large.pt
-export SAM2_REPO=~/sam2          # only if sam2 is not pip-installed
+python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements.txt
+python -m pip install "git+https://github.com/facebookresearch/sam3.git"
+python -m pip install huggingface_hub
 ```
 
-Verify the environment:
+### 4. Obtain SAM 3 model weights
+
+Request access to the official SAM 3 checkpoint:
+
+https://huggingface.co/facebook/sam3
+
+After approval, authenticate and download the checkpoint:
+
+```bash
+hf auth login
+hf download facebook/sam3 sam3.pt
+```
+
+The checkpoint is discovered automatically from the Hugging Face cache.
+Model weights are not distributed with this repository.
+
+### 5. Verify the installation
 
 ```bash
 python scripts/check_env.py
+python -m pip check
+QT_QPA_PLATFORM=offscreen python app.py --self-test
 ```
 
-## Run
+The self-test verifies model loading, device initialization and
+bounding-box-guided mask generation.
+
+## Usage
+
+Launch Filter Annotation Refiner:
 
 ```bash
-python app.py --backend sam2 --device cuda
+python app.py
 ```
 
-| Backend | Notes |
+SAM 3 is selected by default. The application initializes the model
+in a background thread and retains it across conversion sessions.
+
+### Model initialization
+
+1. Discover the SAM 3 checkpoint.
+2. Select the available computation device.
+3. Initialize the segmentation model.
+4. Display model readiness.
+5. Enable conversion when the dataset and model are ready.
+
+If initialization fails, inspect the model status tooltip and use
+the retry control after resolving the reported issue.
+
+### Available backends
+
+| Backend | Description |
 |---|---|
-| `sam2` *(default)* | SAM 2.1. Openly downloadable weights. |
-| `sam3` | SAM 3 / 3.1. Weights are **gated** — request access on Hugging Face first. |
-| `fallback` | Draws placeholder ellipses. **UI testing only — never a usable dataset.** |
+| `sam3` | Default segmentation backend |
+| `sam2` | Optional SAM 2.1 backend |
+| `fallback` | Development and GUI testing only |
 
-Try it without a model or a dataset of your own:
+No silent fallback to SAM 2 is performed.
+
+### Optional configuration
 
 ```bash
-python scripts/make_demo_dataset.py
-python app.py --backend fallback
+python app.py --backend sam3 --device cuda
+python app.py --backend sam3 --checkpoint /path/to/sam3.pt
 ```
+
+To use SAM 2.1 instead, install its dependencies and checkpoint
+separately, then explicitly select it:
+
+```bash
+python app.py --backend sam2
+```
+
+### Troubleshooting
+
+| Issue | Recommended action |
+|---|---|
+| Model access denied | Request access through Hugging Face |
+| Checkpoint missing | Download the official SAM 3 checkpoint |
+| CUDA unavailable | Verify the driver and PyTorch installation |
+| GPU memory exhausted | Close unnecessary GPU workloads |
+| Initialization failed | Inspect the error and retry |
+| Dependency conflict | Run `python -m pip check` |
+
+### Deployment status
+
+SAM 3 source installation has been validated on Linux using an
+NVIDIA RTX A5000 with 24 GB of GPU memory.
+
+The legacy Windows installer requires migration and separate
+validation before it can be distributed as a SAM 3-enabled installer.
 
 ## Workflow
 
@@ -190,7 +273,7 @@ pairwise mask agreement — a direct measure of how consistent they are on your 
 
 ```bash
 pip install pytest pyflakes
-QT_QPA_PLATFORM=offscreen pytest -q      # 115 tests
+QT_QPA_PLATFORM=offscreen python -m pytest -q
 pyflakes refiner tests app.py
 ```
 

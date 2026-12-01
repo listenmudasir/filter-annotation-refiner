@@ -4,7 +4,7 @@ import threading
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QObject, QThread, Signal, Slot
 
 from ..backend.base import SegmentationBackend
 from ..backend.fallback import FallbackBackend
@@ -25,6 +25,30 @@ def build_backend(name: str, device: str | None = None, checkpoint: str | None =
     raise ValueError(f"Unknown backend: {name}")
 
 
+class ModelLoader(QThread):
+    """Initialize a segmentation model outside the GUI thread."""
+
+    def __init__(self, name, device=None, checkpoint=None, parent=None):
+        super().__init__(parent)
+        self.backend_name = name
+        self.device = device
+        self.checkpoint = checkpoint
+        self.backend = None
+        self.error_message = None
+
+    def run(self):
+        try:
+            backend = build_backend(
+                self.backend_name,
+                self.device,
+                self.checkpoint,
+            )
+            backend.load()
+            self.backend = backend
+        except Exception:
+            self.error_message = traceback.format_exc()
+
+
 class ConversionWorker(QObject):
     progress = Signal(int, int, object)
     status = Signal(str)
@@ -41,6 +65,7 @@ class ConversionWorker(QObject):
         device: str | None = None,
         checkpoint: str | None = None,
         resume: bool = True,
+        backend: SegmentationBackend | None = None,
     ):
         super().__init__()
         self.dataset = dataset
@@ -50,6 +75,7 @@ class ConversionWorker(QObject):
         self.device = device
         self.checkpoint = checkpoint
         self.resume = resume
+        self.backend = backend
         self._stop = threading.Event()
         self._pause = threading.Event()
 
@@ -70,9 +96,16 @@ class ConversionWorker(QObject):
     def run(self) -> None:
         cancelled = False
         try:
-            backend = build_backend(self.backend_name, self.device, self.checkpoint)
-            self.status.emit(f"Loading {self.backend_name} backend…")
-            backend.load()
+            backend = self.backend
+
+            if backend is None:
+                self.status.emit(f"Loading {self.backend_name} backend…")
+                backend = build_backend(
+                    self.backend_name, self.device, self.checkpoint
+                )
+                backend.load()
+            else:
+                self.status.emit(f"Reusing initialized {self.backend_name} backend")
             if self._stop.is_set():
                 self.finished.emit({"cancelled": True, "output_root": str(self.output_root)})
                 return

@@ -45,7 +45,7 @@ REVIEW_FILTER_MATCHES = {
     "quality": ("low overall quality",),
 }
 from .widgets import DatasetDropZone, ImagePreview, MetricCard
-from .workers import ConversionWorker, ScanWorker
+from .workers import ConversionWorker, ModelLoader, ScanWorker
 
 
 class MainWindow(QMainWindow):
@@ -54,6 +54,11 @@ class MainWindow(QMainWindow):
         self.backend_name = backend_name
         self.device = device
         self.checkpoint = checkpoint
+        self._model_backend = None
+        self._model_loader = None
+        self._model_state = "idle"
+        self._model_error = None
+        self._preload_enabled = False
         self.dataset: DatasetIndex | None = None
         self.output_root: Path | None = None
         self.worker: ConversionWorker | None = None
@@ -104,6 +109,14 @@ class MainWindow(QMainWindow):
         self.language_combo.setMinimumWidth(110)
         self.language_combo.currentIndexChanged.connect(self._on_language_selected)
         h.addWidget(self.language_combo)
+
+        self.model_status = QLabel()
+        h.addWidget(self.model_status)
+
+        self.model_retry_btn = QPushButton()
+        self.model_retry_btn.clicked.connect(self.start_model_loading)
+        self.model_retry_btn.setVisible(False)
+        h.addWidget(self.model_retry_btn)
         outer.addWidget(header)
 
         self.tabs = QTabWidget()
@@ -117,6 +130,121 @@ class MainWindow(QMainWindow):
 
         translator.languageChanged.connect(self._retranslate)
         self._retranslate()
+
+    def start_model_loading(self) -> None:
+        """Start asynchronous SAM3 initialization once per session."""
+        if self.backend_name != "sam3":
+            return
+
+        if self._model_backend is not None:
+            return
+
+        if self._model_loader is not None:
+            return
+
+        self._preload_enabled = True
+        self._model_state = "loading"
+        self._model_error = None
+
+        self._refresh_model_status()
+        self._refresh_conversion_gate()
+
+        loader = ModelLoader(
+            self.backend_name,
+            self.device,
+            self.checkpoint,
+            parent=self,
+        )
+        self._model_loader = loader
+        loader.finished.connect(self._on_model_loaded)
+        loader.start()
+
+    def _on_model_loaded(self) -> None:
+        loader = self._model_loader
+        if loader is None:
+            return
+
+        self._model_backend = loader.backend
+        self._model_error = loader.error_message
+
+        if self._model_backend is not None:
+            self._model_state = "ready"
+        else:
+            self._model_state = "failed"
+
+        self._model_loader = None
+        loader.deleteLater()
+
+        self._refresh_model_status()
+        self._refresh_conversion_gate()
+
+    def _refresh_model_status(self) -> None:
+        if self._model_state == "ready":
+            text = tr(
+                "model.ready",
+                device=self._model_backend.device_label,
+            )
+            color = "#16803c"
+        elif self._model_state == "loading":
+            text = tr("model.loading")
+            color = "#b7791f"
+        elif self._model_state == "failed":
+            text = tr("model.failed")
+            color = "#c53030"
+        else:
+            text = self.backend_name.upper()
+            color = ""
+
+        self.model_status.setText(text)
+        self.model_status.setStyleSheet(
+            f"color: {color}; font-weight: 600;" if color else ""
+        )
+        self.model_status.setToolTip(self._model_error or text)
+
+        self.model_retry_btn.setText(tr("model.retry"))
+        self.model_retry_btn.setToolTip(self._model_error or "")
+        self.model_retry_btn.setVisible(
+            self._model_state == "failed"
+        )
+
+    def _refresh_conversion_gate(self) -> None:
+        dataset_ready = bool(
+            self.dataset and any(
+                r.annotations for r in self.dataset.convertible_records
+            )
+        )
+
+        model_ready = (
+            not self._preload_enabled
+            or self._model_backend is not None
+        )
+
+        self.start_btn.setEnabled(
+            dataset_ready
+            and model_ready
+            and self.worker_thread is None
+            and not self.scan_in_progress()
+        )
+
+    def closeEvent(self, event):
+        """Do not destroy windows while their worker threads are active."""
+        if self._model_loader is not None:
+            event.ignore()
+            return
+
+        if self.is_running():
+            self._stop_conversion()
+            event.ignore()
+            return
+
+        if self.scan_in_progress():
+            if self.scan_worker is not None:
+                self.scan_worker.stop()
+            event.ignore()
+            return
+
+        self._model_backend = None
+        super().closeEvent(event)
 
     def _on_language_selected(self, index: int) -> None:
         code = self.language_combo.itemData(index)
@@ -140,6 +268,7 @@ class MainWindow(QMainWindow):
         self._retranslate_dataset_page()
         self._retranslate_conversion_page()
         self._retranslate_review_page()
+        self._refresh_model_status()
 
     # ---------------- Dataset page ----------------
     def _build_dataset_page(self) -> QWidget:
@@ -696,6 +825,7 @@ class MainWindow(QMainWindow):
     def _on_scan_thread_finished(self) -> None:
         self.scan_thread = None
         self.scan_worker = None
+        self._refresh_conversion_gate()
 
     def _on_scan_cancelled(self) -> None:
         self.scan_cancel_btn.setVisible(False)
@@ -750,7 +880,8 @@ class MainWindow(QMainWindow):
         # dataset must not stop the other thousands of images from converting. Bad
         # records are skipped and reported instead.
         ready = bool([r for r in ds.convertible_records if r.annotations])
-        self.next_btn.setEnabled(ready); self.start_btn.setEnabled(ready)
+        self.next_btn.setEnabled(ready)
+        self._refresh_conversion_gate()
         self._update_dataset_status()
         self._show_input_preview()
 
@@ -803,6 +934,13 @@ class MainWindow(QMainWindow):
 
     def _start_conversion(self) -> None:
         if not self.dataset: return
+
+        if self.worker_thread is not None:
+            return
+
+        if self._preload_enabled and self._model_backend is None:
+            return
+
         output = Path(self.output_edit.text()).expanduser()
         source_root = self.dataset.root.resolve()
         resolved_output = output.resolve()
@@ -835,7 +973,8 @@ class MainWindow(QMainWindow):
         self._last_preview_at = 0.0
         self.throughput_text.setText(tr("convert.estimating"))
         self.worker_thread = QThread(self)
-        self.worker = ConversionWorker(self.dataset, output, self.backend_name, self._settings(), self.device, self.checkpoint, resume=self.chk_resume.isChecked())
+        self.worker = ConversionWorker(self.dataset, output, self.backend_name, self._settings(), self.device, self.checkpoint, resume=self.chk_resume.isChecked(),
+                                       backend=self._model_backend)
         self.worker.moveToThread(self.worker_thread)
         self.worker_thread.started.connect(self.worker.run)
         self.worker.progress.connect(self._on_progress)
@@ -847,6 +986,7 @@ class MainWindow(QMainWindow):
         # Queued, it would be delivered on the GUI thread, which deadlocks whenever
         # the GUI thread is itself waiting for this thread to finish.
         self.worker.finished.connect(self.worker_thread.quit, Qt.DirectConnection)
+        self.worker.error.connect(self.worker_thread.quit, Qt.DirectConnection)
         # Null our references before the C++ object is destroyed, so a later
         # is_running() check cannot touch a dangling QThread.
         self.worker_thread.finished.connect(self._on_thread_finished)
@@ -918,6 +1058,7 @@ class MainWindow(QMainWindow):
         """Drop references once the worker thread's event loop has exited."""
         self.worker_thread = None
         self.worker = None
+        self._refresh_conversion_gate()
 
     def _stop_conversion(self) -> None:
         if not self.worker:

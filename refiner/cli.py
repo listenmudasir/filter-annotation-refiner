@@ -112,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     translator.load()
     window = MainWindow(args.backend, args.device, args.checkpoint)
     window.show()
+    window.start_model_loading()
     return app.exec()
 
 
