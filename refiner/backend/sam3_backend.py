@@ -10,6 +10,7 @@ from PIL import Image
 from ..geometry import perturb_box
 from ..models import Annotation, CandidateMask
 from .base import SegmentationBackend
+from .sam3_transport import install_binary_transfer
 
 
 PROMPTS = {
@@ -55,6 +56,9 @@ class Sam3Backend(SegmentationBackend):
         self.image_size: tuple[int, int] | None = None
         self._torch = None
         self._release = "sam3"
+        self._batch_cap = 8
+        self._batch_notice = False
+        self.binary_transfer_enabled = False
 
     @property
     def device_label(self) -> str:
@@ -124,6 +128,10 @@ class Sam3Backend(SegmentationBackend):
         if getattr(self.model, "inst_interactive_predictor", None) is None:
             raise RuntimeError("SAM3 model was built without instance interactivity; box-to-mask conversion is unavailable")
         self.processor = Sam3Processor(self.model, device=self.device)
+        if (str(self.device).startswith("cuda") and
+                os.getenv("FAR_SAM3_BINARY_TRANSFER", "1") != "0"):
+            self.binary_transfer_enabled = install_binary_transfer(
+                self.model.inst_interactive_predictor, torch)
 
     def _autocast(self):
         if self._torch is not None and str(self.device).startswith("cuda"):
@@ -158,7 +166,7 @@ class Sam3Backend(SegmentationBackend):
             if np.issubdtype(mask.dtype, np.floating):
                 mask = mask > 0.0
             else:
-                mask = mask.astype(bool)
+                mask = mask.astype(bool, copy=False)
             score = float(scores[i]) if i < len(scores) and np.isfinite(scores[i]) else 0.0
             out.append((mask, score))
         return out
@@ -222,9 +230,12 @@ class Sam3Backend(SegmentationBackend):
         if prediction is None:
             raise RuntimeError(f"SAM3 prediction failed for '{prompt_name}': " + " | ".join(errors))
 
-        masks, scores, _ = prediction
+        return self._format_candidates(flat, prompt_name)
+
+    def _format_candidates(self, flat, prompt_name: str) -> list[CandidateMask]:
+        width, height = self.image_size
         out: list[CandidateMask] = []
-        for j, (mask, score) in enumerate(self._flatten_predictions(masks, scores)):
+        for j, (mask, score) in enumerate(flat):
             if mask.shape != (height, width):
                 import cv2
                 mask = cv2.resize(mask.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST).astype(bool)
@@ -233,6 +244,72 @@ class Sam3Backend(SegmentationBackend):
             out.append(CandidateMask(mask, score, f"{prompt_name} / mask {j + 1}"))
         if not out:
             raise RuntimeError(f"SAM3 produced no non-empty mask for '{prompt_name}'")
+        return out
+
+    def _prompt_batch_size(self, remaining: int) -> int:
+        """Conservative free-memory heuristic, not a calibrated optimum."""
+        if remaining < 2 or not str(self.device).startswith("cuda") or self._torch is None:
+            return 1
+        try:
+            cap = min(self._batch_cap, max(1, int(os.getenv("FAR_SAM3_PROMPT_BATCH", "1"))))
+            free, _ = self._torch.cuda.mem_get_info(self._torch.device(self.device))
+            width, height = self.image_size
+            # Account for full-resolution masks, intermediate buffers and decoder workspace.
+            per_prompt = 96 * width * height + 128 * 1024**2
+            return max(1, min(remaining, cap, int(0.40 * free / per_prompt)))
+        except (ValueError, TypeError, RuntimeError):
+            return 1
+
+    def _predict_group(self, prompts, errors) -> list[CandidateMask]:
+        """Batch independent XYXY boxes on one cached image; preserve order."""
+        if len(prompts) > 1:
+            try:
+                width, height = self.image_size
+                boxes = np.asarray([
+                    self._validate_box(box, width, height) for _, box in prompts
+                ], dtype=np.float32)
+                masks, scores, low_res = self._run_predict(boxes, multimask_output=True)
+                masks, scores = np.asarray(masks), np.asarray(scores)
+                if (masks.ndim != 4 or masks.shape[0] != len(prompts)
+                        or scores.shape != masks.shape[:2]):
+                    raise RuntimeError(f"Unexpected batched SAM3 shapes: {masks.shape}, {scores.shape}")
+                groups = []
+                for i, (name, _) in enumerate(prompts):
+                    flat = self._flatten_predictions(masks[i], scores[i])
+                    try:
+                        groups.append(self._format_candidates(flat, name))
+                    except RuntimeError:
+                        groups.append(None)
+                # Drop the large FP32 buffer before individual retries.
+                del masks, scores, flat, low_res
+            except Exception as exc:
+                # Older SAM3 revisions may not accept batched box prompts.
+                # After a failed group, reduce future batch size; retain the original
+                # single-prompt behavior for this group. Never change backend/preset.
+                oom = isinstance(exc, self._torch.cuda.OutOfMemoryError)
+                self._batch_cap = max(1, len(prompts) // 2) if oom else 1
+                if not self._batch_notice:
+                    import warnings
+                    warnings.warn(f"SAM3 prompt batching reduced to {self._batch_cap}: {exc}", RuntimeWarning)
+                    self._batch_notice = True
+                groups = None
+            else:
+                out = []
+                for (name, box), group in zip(prompts, groups):
+                    if group is not None:
+                        out.extend(group)
+                    else:
+                        try:
+                            out.extend(self._predict(box, name))
+                        except Exception as exc:
+                            errors.append(str(exc))
+                return out
+        out = []
+        for name, box in prompts:
+            try:
+                out.extend(self._predict(box, name))
+            except Exception as exc:
+                errors.append(str(exc))
         return out
 
     @staticmethod
@@ -271,14 +348,15 @@ class Sam3Backend(SegmentationBackend):
         candidates: list[CandidateMask] = []
         prompt_errors: list[str] = []
 
-        for prompt_name, scale, dx, dy in specs:
-            box = perturb_box(annotation.bbox_xyxy, width, height, scale, dx, dy)
-            try:
-                candidates.extend(self._predict(box, prompt_name))
-            except Exception as exc:
-                # A perturbed prompt may fail while the original is valid. Preserve useful
-                # candidates and report all failures only if every prompt fails.
-                prompt_errors.append(str(exc))
+        prompts = [
+            (name, perturb_box(annotation.bbox_xyxy, width, height, scale, dx, dy))
+            for name, scale, dx, dy in specs
+        ]
+        offset = 0
+        while offset < len(prompts):
+            size = self._prompt_batch_size(len(prompts) - offset)
+            candidates.extend(self._predict_group(prompts[offset:offset + size], prompt_errors))
+            offset += size
 
         if preset in {"balanced", "maximum"} and candidates:
             seed = max(candidates, key=lambda c: c.sam_score)
